@@ -1,0 +1,179 @@
+from pathlib import Path
+import subprocess
+from typing import list
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+
+app = FastAPI(title="Joern Invoke API")
+
+
+ALLOWED_COMMANDS = {
+    "joern",
+    "joern-parse",
+    "joern-scan",
+    "joern-export",
+    "joern-flow",
+    "joern-slice",
+}
+
+
+class JoernInvokeRequest(BaseModel):
+    command: str = Field(..., example="joern-parse")
+    args: list[str] = Field(default_factory=list)
+    timeout_seconds: int = 1800
+    working_dir: str = "/workspace"
+
+
+class JoernInvokeResponse(BaseModel):
+    command: list[str]
+    return_code: int
+    stdout: str
+    stderr: str
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/invoke", response_model=JoernInvokeResponse)
+def invoke_joern(req: JoernInvokeRequest):
+    if req.command not in ALLOWED_COMMANDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Command not allowed: {req.command}",
+        )
+
+    working_dir = Path(req.working_dir).resolve()
+
+    if not working_dir.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Working directory not found: {working_dir}",
+        )
+
+    cmd = [req.command, *req.args]
+
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(working_dir),
+            capture_output=True,
+            text=True,
+            timeout=req.timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise HTTPException(
+            status_code=408,
+            detail={
+                "message": "Joern command timed out",
+                "command": cmd,
+                "stdout": e.stdout,
+                "stderr": e.stderr,
+            },
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": "Failed to invoke Joern",
+                "error": str(e),
+                "command": cmd,
+            },
+        )
+
+    return {
+        "command": cmd,
+        "return_code": result.returncode,
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+    }
+
+
+-------------------------------
+
+FROM joernio/joern:master
+
+WORKDIR /app
+
+RUN pip3 install fastapi uvicorn pydantic
+
+COPY joern_api.py /app/joern_api.py
+
+EXPOSE 8000
+
+ENTRYPOINT ["python3", "-m", "uvicorn", "joern_api:app", "--host", "0.0.0.0", "--port", "8000"]
+
+---------------------------------------
+
+
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    container_name: agent-backend
+    volumes:
+      - shared-workspace:/workspace
+    environment:
+      JOERN_API_URL: http://joern-api:8000
+    depends_on:
+      - joern-api
+
+  joern-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.joern-api
+    container_name: joern-api
+    volumes:
+      - shared-workspace:/workspace
+    ports:
+      - "8000:8000"
+
+volumes:
+  shared-workspace:
+
+---------------------------------------------------
+
+
+import os
+import requests
+from typing import list
+
+
+JOERN_API_URL = os.getenv("JOERN_API_URL", "http://joern-api:8000")
+
+
+def invoke_joern(
+    command: str,
+    args: list[str] | None = None,
+    working_dir: str = "/workspace",
+    timeout_seconds: int = 1800,
+) -> dict:
+    payload = {
+        "command": command,
+        "args": args or [],
+        "working_dir": working_dir,
+        "timeout_seconds": timeout_seconds,
+    }
+
+    response = requests.post(
+        f"{JOERN_API_URL}/invoke",
+        json=payload,
+        timeout=timeout_seconds + 30,
+    )
+
+    response.raise_for_status()
+    result = response.json()
+
+    if result["return_code"] != 0:
+        raise RuntimeError(
+            f"Joern command failed\n"
+            f"Command: {result['command']}\n"
+            f"STDOUT:\n{result['stdout']}\n"
+            f"STDERR:\n{result['stderr']}"
+        )
+
+    return result
